@@ -12,7 +12,7 @@
     font-family: 'Space Grotesk', system-ui, sans-serif;
   }
   #stage { position: relative; width: 100vw; height: 100vh; }
-  video { display: none; } /* source only, we draw to canvas ourselves */
+  video { display: none; }
   canvas#output {
     position: absolute; inset: 0;
     width: 100%; height: 100%;
@@ -27,7 +27,6 @@
     display: flex; justify-content: space-between; align-items: center;
     gap: 8px;
   }
-  #status .msg { flex: 1; }
 
   #controls {
     position: absolute; bottom: 20px; left: 0; right: 0;
@@ -69,7 +68,7 @@
   <video id="video" autoplay playsinline muted></video>
   <canvas id="output"></canvas>
 
-  <div id="status"><span class="msg" id="statusMsg"></span></div>
+  <div id="status"><span id="statusMsg"></span><span id="fpsMsg"></span></div>
 
   <div id="controls">
     <button class="ctrl-btn" id="slicesDown">− segmen</button>
@@ -92,24 +91,31 @@ const video = document.getElementById('video');
 const canvas = document.getElementById('output');
 const ctx = canvas.getContext('2d');
 const statusMsg = document.getElementById('statusMsg');
+const fpsMsg = document.getElementById('fpsMsg');
 const startOverlay = document.getElementById('startOverlay');
 const startBtn = document.getElementById('startBtn');
 const loadingNote = document.getElementById('loadingNote');
 
+// offscreen low-res buffer — kaleidoscope slices sample from THIS, not the raw HD video
+const buf = document.createElement('canvas');
+const bctx = buf.getContext('2d');
+const BUF_W = 480, BUF_H = 360;
+buf.width = BUF_W; buf.height = BUF_H;
+
 let handLandmarker = null;
 let running = false;
 let mirrored = true;
-let slices = 8;
+let slices = 6;
 
-document.getElementById('slicesUp').addEventListener('click', () => {
-  slices = Math.min(24, slices + 2);
-});
-document.getElementById('slicesDown').addEventListener('click', () => {
-  slices = Math.max(4, slices - 2);
-});
-document.getElementById('toggleMirror').addEventListener('click', () => {
-  mirrored = !mirrored;
-});
+// smoothed landmark state (video-space, BUF coords) — updated every render frame
+let smooth = null; // { wrist, thumb, index, middle }
+let lastDetectMs = 0;
+const DETECT_INTERVAL_MS = 40; // ~25 detections/sec, decoupled from render fps
+const SMOOTH_FACTOR = 0.45;    // higher = snappier, lower = smoother/laggier
+
+document.getElementById('slicesUp').addEventListener('click', () => { slices = Math.min(16, slices + 2); });
+document.getElementById('slicesDown').addEventListener('click', () => { slices = Math.max(4, slices - 2); });
+document.getElementById('toggleMirror').addEventListener('click', () => { mirrored = !mirrored; });
 
 function resizeCanvas() {
   canvas.width = window.innerWidth;
@@ -118,7 +124,6 @@ function resizeCanvas() {
 window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
 
-// ---------- setup: camera + hand landmarker ----------
 async function setup() {
   loadingNote.textContent = 'Memuat model hand-tracking...';
   const vision = await FilesetResolver.forVisionTasks(
@@ -135,7 +140,8 @@ async function setup() {
 
   loadingNote.textContent = 'Minta izin kamera...';
   const stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+    // resolusi lebih rendah = jauh lebih ringan buat di-redraw berkali-kali
+    video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
     audio: false
   });
   video.srcObject = stream;
@@ -158,9 +164,20 @@ startBtn.addEventListener('click', () => {
   });
 });
 
-// ---------- kaleidoscope drawing ----------
-// draws `slices` mirrored/rotated copies of the video around (cx, cy) in VIDEO pixel space,
-// clipped to whatever clip path is already set on ctx before calling this.
+function lerp(a, b, t) { return a + (b - a) * t; }
+function lerpPt(a, b, t) { return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) }; }
+
+// reflects point p across the line through a-b
+function reflectAcrossLine(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy || 1e-6;
+  const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq;
+  const projX = a.x + t * dx, projY = a.y + t * dy;
+  return { x: 2 * projX - p.x, y: 2 * projY - p.y };
+}
+
+// draws `slices` mirrored/rotated copies of `buf` around (cx, cy), all in BUF pixel space.
+// caller must have already set a clip path before calling this.
 function drawKaleidoscopeAt(cx, cy, radius) {
   const angle = (Math.PI * 2) / slices;
   for (let i = 0; i < slices; i++) {
@@ -173,85 +190,100 @@ function drawKaleidoscopeAt(cx, cy, radius) {
     ctx.arc(0, 0, radius, -angle / 2 - 0.02, angle / 2 + 0.02);
     ctx.closePath();
     ctx.clip();
-    ctx.drawImage(video, -cx, -cy, video.videoWidth, video.videoHeight);
+    ctx.drawImage(buf, -cx, -cy);
     ctx.restore();
   }
 }
 
-// ---------- main loop ----------
-function loop() {
+function loop(nowMs) {
   if (!running) return;
 
-  const now = performance.now();
-  const result = handLandmarker.detectForVideo(video, now);
+  // 1) refresh the small offscreen buffer once per frame — every subsequent
+  //    drawImage (background + all kaleidoscope slices) reads from this small
+  //    canvas instead of the full camera feed, which is the main perf win.
+  bctx.drawImage(video, 0, 0, BUF_W, BUF_H);
 
-  // fill background with a dim version of the raw feed
+  // 2) run hand detection at a capped rate, independent of render fps
+  if (nowMs - lastDetectMs > DETECT_INTERVAL_MS) {
+    lastDetectMs = nowMs;
+    const result = handLandmarker.detectForVideo(video, nowMs);
+    if (result.landmarks && result.landmarks.length > 0) {
+      const lm = result.landmarks[0];
+      const target = {
+        wrist:  { x: lm[0].x * BUF_W,  y: lm[0].y * BUF_H },
+        thumb:  { x: lm[4].x * BUF_W,  y: lm[4].y * BUF_H },
+        index:  { x: lm[8].x * BUF_W,  y: lm[8].y * BUF_H },
+        middle: { x: lm[12].x * BUF_W, y: lm[12].y * BUF_H },
+      };
+      if (!smooth) {
+        smooth = target;
+      } else {
+        smooth = {
+          wrist:  lerpPt(smooth.wrist,  target.wrist,  SMOOTH_FACTOR),
+          thumb:  lerpPt(smooth.thumb,  target.thumb,  SMOOTH_FACTOR),
+          index:  lerpPt(smooth.index,  target.index,  SMOOTH_FACTOR),
+          middle: lerpPt(smooth.middle, target.middle, SMOOTH_FACTOR),
+        };
+      }
+    } else {
+      smooth = null;
+    }
+  }
+
+  // 3) render — canvas-space mapping (cover-fit + optional mirror)
+  const scale = Math.max(canvas.width / BUF_W, canvas.height / BUF_H);
+  const dw = BUF_W * scale, dh = BUF_H * scale;
+  const dx = (canvas.width - dw) / 2, dy = (canvas.height - dh) / 2;
+
   ctx.save();
   if (mirrored) { ctx.translate(canvas.width, 0); ctx.scale(-1, 1); }
-  const scale = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
-  const dw = video.videoWidth * scale, dh = video.videoHeight * scale;
-  const dx = (canvas.width - dw) / 2, dy = (canvas.height - dh) / 2;
-  ctx.globalAlpha = 0.25;
-  ctx.drawImage(video, dx, dy, dw, dh);
+  ctx.globalAlpha = 0.22;
+  ctx.drawImage(buf, dx, dy, dw, dh);
   ctx.globalAlpha = 1;
   ctx.restore();
 
-  if (result.landmarks && result.landmarks.length > 0) {
-    const lm = result.landmarks[0]; // normalized [0,1] coords, origin top-left of video frame
-    const vw = video.videoWidth, vh = video.videoHeight;
+  if (smooth) {
+    // bowtie shape: mirror the thumb tip across the index–middle line, so the
+    // frame is two triangles sharing the index–middle edge (closer to the
+    // hourglass shape in the reference photo) instead of a plain kite.
+    const thumbMirrored = reflectAcrossLine(smooth.thumb, smooth.index, smooth.middle);
+    const poly = [smooth.thumb, smooth.index, thumbMirrored, smooth.middle];
 
-    // landmark indices: 0 wrist, 4 thumb tip, 8 index tip, 12 middle tip
-    const pts = [0, 4, 8, 12].map((i) => ({
-      x: lm[i].x * vw,
-      y: lm[i].y * vh,
-    }));
-    const [wrist, thumb, index, middle] = pts;
-
-    // map video-space point -> canvas-space point (accounts for cover-fit scale + mirror)
     function toCanvas(p) {
       let x = dx + p.x * scale;
       const y = dy + p.y * scale;
       if (mirrored) x = canvas.width - x;
       return { x, y };
     }
-    const cWrist = toCanvas(wrist), cThumb = toCanvas(thumb),
-          cIndex = toCanvas(index), cMiddle = toCanvas(middle);
+    const cPoly = poly.map(toCanvas);
 
-    const spread = Math.hypot(cIndex.x - cThumb.x, cIndex.y - cThumb.y)
-                  + Math.hypot(cMiddle.x - cThumb.x, cMiddle.y - cThumb.y);
-    const radius = Math.max(60, spread * 1.1);
+    const cx = (cPoly[0].x + cPoly[1].x + cPoly[2].x + cPoly[3].x) / 4;
+    const cy = (cPoly[0].y + cPoly[1].y + cPoly[2].y + cPoly[3].y) / 4;
+    const spread = Math.hypot(cPoly[0].x - cx, cPoly[0].y - cy)
+                 + Math.hypot(cPoly[2].x - cx, cPoly[2].y - cy);
+    const radius = Math.max(70, spread);
 
-    // clip to the kite/quad shape formed by wrist -> thumb -> index -> middle -> back to wrist
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(cWrist.x, cWrist.y);
-    ctx.lineTo(cThumb.x, cThumb.y);
-    ctx.lineTo(cIndex.x, cIndex.y);
-    ctx.lineTo(cMiddle.x, cMiddle.y);
+    ctx.moveTo(cPoly[0].x, cPoly[0].y);
+    for (let i = 1; i < cPoly.length; i++) ctx.lineTo(cPoly[i].x, cPoly[i].y);
     ctx.closePath();
     ctx.clip();
 
-    // draw kaleidoscope in VIDEO pixel space: transform ctx so its local coordinate
-    // system matches the video's own pixel space (undo the cover-fit scale + mirror),
-    // then the centroid/radius can be used directly in video-space.
     ctx.translate(dx, dy);
     if (mirrored) { ctx.translate(canvas.width - 2 * dx, 0); ctx.scale(-1, 1); }
     ctx.scale(scale, scale);
-    const vCx = (wrist.x + thumb.x + index.x + middle.x) / 4;
-    const vCy = (wrist.y + thumb.y + index.y + middle.y) / 4;
+    const vCx = (poly[0].x + poly[1].x + poly[2].x + poly[3].x) / 4;
+    const vCy = (poly[0].y + poly[1].y + poly[2].y + poly[3].y) / 4;
     drawKaleidoscopeAt(vCx, vCy, radius / scale);
-
     ctx.restore();
 
-    // thin outline of the tracked frame, for visual feedback
     ctx.save();
-    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.3)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(cWrist.x, cWrist.y);
-    ctx.lineTo(cThumb.x, cThumb.y);
-    ctx.lineTo(cIndex.x, cIndex.y);
-    ctx.lineTo(cMiddle.x, cMiddle.y);
+    ctx.moveTo(cPoly[0].x, cPoly[0].y);
+    for (let i = 1; i < cPoly.length; i++) ctx.lineTo(cPoly[i].x, cPoly[i].y);
     ctx.closePath();
     ctx.stroke();
     ctx.restore();
